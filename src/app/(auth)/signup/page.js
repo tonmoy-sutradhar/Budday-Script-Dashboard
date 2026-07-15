@@ -226,7 +226,7 @@ const Page = () => {
               disabled={isLoading}
               className="w-full rounded-lg bg-blue-600 py-2.5 text-sm font-semibold text-white transition hover:bg-blue-700 disabled:opacity-60"
             >
-              {isLoading ? "Creating account..." : "Login now"}
+              {isLoading ? "Creating account..." : "Register Account"}
             </button>
           </form>
 

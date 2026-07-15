@@ -1,6 +1,7 @@
-// src/app/(feed)/feed/page.jsx
 "use client";
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useRef, useState, useCallback } from "react";
+import { useRouter } from "next/navigation";
+import { useDispatch } from "react-redux";
 import {
   Search,
   Home,
@@ -21,12 +22,16 @@ import {
   Calendar,
   FileText,
   Send,
+  LogOut,
 } from "lucide-react";
 import {
   useGetFeedQuery,
   useCreatePostMutation,
 } from "../../redux/fetures/feed/feedApi";
+import { apiSlice } from "../../redux/api/apiSlice";
 import PostCard from "../../Components/feed/PostCard";
+import { useGetProfileQuery } from "../../redux/fetures/auth/authApi";
+import { getMediaUrl } from "../../utils/getMediaUrl";
 
 const stories = [
   { id: 1, name: "Ryan Roslansky", img: "https://i.pravatar.cc/150?img=12" },
@@ -113,46 +118,120 @@ const explore = [
   { icon: Save, label: "Save post" },
 ];
 
-const LIMIT = 5;
+const LIMIT = 50; // Maximum allowed by backend
 
 const FeedPage = () => {
+  const router = useRouter();
+  const dispatch = useDispatch();
+
+  const [checkingAuth, setCheckingAuth] = useState(true);
+  const [profileMenuOpen, setProfileMenuOpen] = useState(false);
+
   const [page, setPage] = useState(1);
   const [posts, setPosts] = useState([]);
   const [text, setText] = useState("");
   const [imageFile, setImageFile] = useState(null);
+  const [hasMore, setHasMore] = useState(true);
+  const [isLoadingAll, setIsLoadingAll] = useState(false);
+  const [totalPosts, setTotalPosts] = useState(0);
   const loadMoreRef = useRef(null);
   const loadedPages = useRef(new Set());
 
-  const { data, isFetching } = useGetFeedQuery({ page, limit: LIMIT });
+  // ---- Auth guard: no token -> straight to /login ----
+  useEffect(() => {
+    const token = localStorage.getItem("token");
+    if (!token) {
+      router.replace("/login");
+      return;
+    }
+    setCheckingAuth(false);
+  }, [router]);
+
+  // Get user profile data
+  const { data: profileData } = useGetProfileQuery(undefined, {
+    skip: checkingAuth,
+  });
+
+  const user = profileData?.data?.attributes?.user;
+  const userInitial = user?.firstName?.[0] || user?.email?.[0] || "U";
+  const fullName = user ? `${user.firstName} ${user.lastName}` : "User";
+
+  // Get feed with pagination
+  const { data, isFetching, isError, refetch } = useGetFeedQuery(
+    { page, limit: LIMIT },
+    { skip: checkingAuth },
+  );
+
   const [createPost, { isLoading: isPosting }] = useCreatePostMutation();
 
+  // Process feed data and accumulate posts
   useEffect(() => {
     if (data && !loadedPages.current.has(page)) {
       loadedPages.current.add(page);
-      setPosts((prev) => [...prev, ...data.results]);
+
+      let postsData = [];
+      let total = 0;
+
+      // Extract posts and total from response
+      if (data.results) {
+        postsData = data.results;
+        total = data.total || data.totalResults || data.totalCount || 0;
+      } else if (Array.isArray(data)) {
+        postsData = data;
+        total = data.length;
+      } else if (data.data && Array.isArray(data.data)) {
+        postsData = data.data;
+        total = data.total || data.data.length;
+      } else {
+        postsData = data.posts || data.items || [];
+        total = data.total || postsData.length;
+      }
+
+      // Avoid duplicates
+      setPosts((prev) => {
+        const existingIds = new Set(prev.map((p) => p.id));
+        const uniqueNewPosts = postsData.filter((p) => !existingIds.has(p.id));
+        return [...prev, ...uniqueNewPosts];
+      });
+
+      setTotalPosts(total);
+
+      // Check if we have more pages
+      const totalPages =
+        data.totalPages || data.pages || Math.ceil(total / LIMIT);
+      setHasMore(page < totalPages);
+
+      setIsLoadingAll(false);
     }
   }, [data, page]);
 
+  // Intersection Observer for infinite scroll
   useEffect(() => {
+    if (!loadMoreRef.current || !hasMore || isFetching || isLoadingAll) return;
+
     const observer = new IntersectionObserver(
       (entries) => {
         if (
           entries[0].isIntersecting &&
-          data &&
-          page < data.totalPages &&
-          !isFetching
+          hasMore &&
+          !isFetching &&
+          !isLoadingAll
         ) {
-          setPage((p) => p + 1);
+          setIsLoadingAll(true);
+          setPage((prev) => prev + 1);
         }
       },
-      { threshold: 1 },
+      { threshold: 0.1, rootMargin: "100px" },
     );
-    const el = loadMoreRef.current;
-    if (el) observer.observe(el);
+
+    observer.observe(loadMoreRef.current);
+
     return () => {
-      if (el) observer.unobserve(el);
+      if (loadMoreRef.current) {
+        observer.unobserve(loadMoreRef.current);
+      }
     };
-  }, [data, page, isFetching]);
+  }, [hasMore, isFetching, isLoadingAll]);
 
   const handlePostSubmit = async (e) => {
     e.preventDefault();
@@ -166,13 +245,72 @@ const FeedPage = () => {
       await createPost(formData).unwrap();
       setText("");
       setImageFile(null);
+
+      // Reset pagination state but keep existing posts
       loadedPages.current.clear();
-      setPosts([]);
       setPage(1);
-    } catch {
-      // keep the draft on failure so nothing is lost
+      setHasMore(true);
+
+      // Refetch the first page to get the new post
+      const result = await refetch();
+
+      // If we have new data, prepend the new post to existing posts
+      if (result.data) {
+        let newPosts = [];
+        if (result.data.results) {
+          newPosts = result.data.results;
+        } else if (Array.isArray(result.data)) {
+          newPosts = result.data;
+        } else if (result.data.data && Array.isArray(result.data.data)) {
+          newPosts = result.data.data;
+        } else {
+          newPosts = result.data.posts || result.data.items || [];
+        }
+
+        // Update total posts count
+        const total =
+          result.data.total ||
+          result.data.totalResults ||
+          result.data.totalCount ||
+          0;
+        setTotalPosts(total);
+
+        // Merge new posts with existing ones, avoiding duplicates
+        setPosts((prev) => {
+          const newPostIds = new Set(newPosts.map((p) => p.id));
+          // Remove any posts that are already in the new posts list (to avoid duplicates)
+          const filteredPrev = prev.filter((p) => !newPostIds.has(p.id));
+          // Combine: new posts first (newest), then the rest
+          return [...newPosts, ...filteredPrev];
+        });
+
+        // Check if we have more pages
+        const totalPages =
+          result.data.totalPages ||
+          result.data.pages ||
+          Math.ceil(total / LIMIT);
+        setHasMore(1 < totalPages);
+      }
+    } catch (error) {
+      console.error("Error creating post:", error);
     }
   };
+
+  // ---- Logout: clear token, clear cached RTK Query data, go to /login ----
+  const handleLogout = () => {
+    localStorage.removeItem("token");
+    dispatch(apiSlice.util.resetApiState());
+    router.replace("/login");
+  };
+
+  // Avoid flashing feed content before the auth check finishes
+  if (checkingAuth) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[#f3f5f9]">
+        <p className="text-sm text-gray-400">Loading...</p>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen bg-[#f3f5f9]">
@@ -212,16 +350,48 @@ const FeedPage = () => {
               2
             </span>
           </div>
-          <div className="flex items-center gap-2">
-            <img
-              src="https://i.pravatar.cc/150?img=15"
-              className="h-8 w-8 rounded-full"
-              alt="me"
-            />
-            <span className="text-sm font-medium text-gray-700">
-              Dylan Field
-            </span>
-            <ChevronDown size={16} className="text-gray-400" />
+
+          {/* Profile + logout dropdown */}
+          <div className="relative">
+            <button
+              onClick={() => setProfileMenuOpen((v) => !v)}
+              className="flex items-center gap-2"
+            >
+              {user?.image ? (
+                <img
+                  src={getMediaUrl(user.image)}
+                  className="h-8 w-8 rounded-full object-cover"
+                  alt="profile"
+                />
+              ) : (
+                <div className="flex h-8 w-8 items-center justify-center rounded-full bg-blue-500 text-sm font-semibold text-white">
+                  {userInitial.toUpperCase()}
+                </div>
+              )}
+              <span className="text-sm font-medium text-gray-700">
+                {fullName}
+              </span>
+              <ChevronDown size={16} className="text-gray-400" />
+            </button>
+
+            {profileMenuOpen && (
+              <>
+                {/* backdrop to close on outside click */}
+                <div
+                  className="fixed inset-0 z-10"
+                  onClick={() => setProfileMenuOpen(false)}
+                />
+                <div className="absolute right-0 top-full z-20 mt-2 w-40 overflow-hidden rounded-lg border border-gray-100 bg-white shadow-lg">
+                  <button
+                    onClick={handleLogout}
+                    className="flex w-full items-center gap-2 px-4 py-2.5 text-sm text-red-600 hover:bg-red-50"
+                  >
+                    <LogOut size={16} />
+                    Logout
+                  </button>
+                </div>
+              </>
+            )}
           </div>
         </div>
       </header>
@@ -331,11 +501,17 @@ const FeedPage = () => {
             className="rounded-2xl bg-white p-5 shadow-sm"
           >
             <div className="flex items-center gap-3">
-              <img
-                src="https://i.pravatar.cc/150?img=15"
-                className="h-10 w-10 rounded-full"
-                alt="me"
-              />
+              {user?.image ? (
+                <img
+                  src={getMediaUrl(user.image)}
+                  className="h-10 w-10 rounded-full object-cover"
+                  alt="profile"
+                />
+              ) : (
+                <div className="flex h-10 w-10 items-center justify-center rounded-full bg-blue-500 text-sm font-semibold text-white">
+                  {userInitial.toUpperCase()}
+                </div>
+              )}
               <input
                 value={text}
                 onChange={(e) => setText(e.target.value)}
@@ -379,24 +555,56 @@ const FeedPage = () => {
             </div>
           </form>
 
-          {/* posts — dynamic, scrollable */}
+          {/* Error state */}
+          {isError && posts.length === 0 && (
+            <div className="rounded-2xl bg-white p-6 text-center">
+              <p className="text-red-500">
+                Failed to load posts. Please try again.
+              </p>
+              <button
+                onClick={() => refetch()}
+                className="mt-4 rounded-lg bg-blue-600 px-4 py-2 text-sm text-white hover:bg-blue-700"
+              >
+                Retry
+              </button>
+            </div>
+          )}
+
+          {/* Posts */}
+          {posts.length === 0 && !isFetching && !isError && (
+            <div className="rounded-2xl bg-white p-10 text-center text-gray-500">
+              <p className="text-lg">No posts yet</p>
+              <p className="mt-2 text-sm">
+                Be the first to share something! 🚀
+              </p>
+            </div>
+          )}
+
           {posts.map((post) => (
             <PostCard key={post.id} post={post} />
           ))}
 
-          {isFetching && (
-            <p className="py-4 text-center text-sm text-gray-400">
-              Loading posts...
-            </p>
+          {/* Loading more indicator */}
+          {isFetching && posts.length > 0 && (
+            <div className="py-6 text-center">
+              <div className="inline-block h-8 w-8 animate-spin rounded-full border-4 border-blue-600 border-t-transparent"></div>
+              <p className="mt-2 text-sm text-gray-400">
+                Loading more posts...
+              </p>
+            </div>
           )}
-          {data && page >= data.totalPages && posts.length > 0 && (
-            <p className="py-4 text-center text-xs text-gray-400">
-              You're all caught up 🎉
-            </p>
+
+          {/* End of feed */}
+          {!hasMore && posts.length > 0 && (
+            <div className="py-6 text-center">
+              <p className="text-sm text-gray-400">
+                🎉 You've seen all {totalPosts} posts
+              </p>
+            </div>
           )}
 
           {/* infinite-scroll sentinel */}
-          <div ref={loadMoreRef} className="h-2" />
+          {hasMore && <div ref={loadMoreRef} className="h-4" />}
         </main>
 
         {/* Right sidebar — static */}
@@ -481,15 +689,3 @@ const FeedPage = () => {
 };
 
 export default FeedPage;
-
-// import React from "react";
-
-// const page = () => {
-//   return (
-//     <div>
-//       <h1>page</h1>
-//     </div>
-//   );
-// };
-
-// export default page;
