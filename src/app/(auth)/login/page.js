@@ -45,7 +45,7 @@ const Page = () => {
     setError("");
     try {
       await login(formData).unwrap();
-      router.push("/feed");
+      router.push("/");
     } catch (err) {
       setError(
         err?.data?.message || "Login failed. Please check your credentials.",
