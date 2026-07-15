@@ -16,7 +16,7 @@ export const apiSlice = createApi({
       return headers;
     },
   }),
-  tagTypes: ["Users", "Profile"],
+  tagTypes: ["Users", "Profile", "Posts", "Comments", "Replies"],
 
   endpoints: () => ({}),
 });

@@ -160,10 +160,7 @@ const Page = () => {
                 />
                 Remember me
               </label>
-              <Link
-                href="/forgot-password"
-                className="font-medium text-blue-600"
-              >
+              <Link href="/#" className="font-medium text-blue-600">
                 Forgot password?
               </Link>
             </div>
